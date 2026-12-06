@@ -933,6 +933,21 @@ void marlin_mm(
   }
 
   host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_shared_mem));
+  if (getenv("SGL_MOE_DEBUG")) {
+    int thread_k_blocks_dbg = thread_k / 16;
+    int thread_n_blocks_dbg = thread_n / 16;
+    int k_tiles_dbg = prob_k / 16 / thread_k_blocks_dbg;
+    int n_tiles_dbg = prob_n / 16 / thread_n_blocks_dbg;
+    fprintf(
+        stderr,
+        "[moe_wna16_marlin DEBUG] prob_m(block)=%d prob_n=%d prob_k=%d top_k=%d "
+        "num_threads=%d thread_k=%d(tk_blocks=%d) thread_n=%d(tn_blocks=%d) "
+        "blocks_per_sm=%d sms=%d blocks(gridDim.x)=%d max_shared_mem=%dB "
+        "k_tiles=%d n_tiles=%d\n",
+        prob_m, prob_n, prob_k, top_k, num_threads, thread_k, thread_k_blocks_dbg,
+        thread_n, thread_n_blocks_dbg, exec_cfg.blocks_per_sm, sms, blocks, max_shared_mem,
+        k_tiles_dbg, n_tiles_dbg);
+  }
   // clang-format off
   kernel<<<blocks, num_threads, max_shared_mem, stream>>>(
       A_ptr, B_ptr, C_ptr, C_tmp_ptr, bias_ptr, s_ptr, s2_ptr, zp_ptr, g_idx_ptr,

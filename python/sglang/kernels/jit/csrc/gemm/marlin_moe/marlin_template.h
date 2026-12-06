@@ -913,6 +913,13 @@ __global__ void Marlin(
 
   // all remaining shared memory is used to cache A (input)
   // sh_a_max_row is at least ` stages * 16 * thread_m_blocks `
+  // NOTE(sglang local, 2026-12-04, SM120): an earlier experiment here bumped
+  // the reserve from 1024 to 4096B; that did NOT fix the large-M OOB (the
+  // real cause is a NEGATIVE A budget at thread_m_blocks=4, i.e.
+  // moe_block_size=64, on 99KB/block smem) and it REGRESSED small-M cases
+  // (M4all0 -> NaN) by shrinking the A region below what staging needs.
+  // Reverted to the original 1024B. The actual fix is capping
+  // block_size_m<=48 in fused_marlin_moe.py on low-smem devices.
   int sh_a_max_row = ((max_shared_mem - 1024) / 16 - shm_size_used) / (thread_k_blocks * 2);
 
   // Register storage for double buffer of shared memory reads.

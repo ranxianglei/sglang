@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -159,7 +160,12 @@ def moe_wna16_marlin_gemm(
         a_tmp = torch.empty(0, dtype=a.dtype, device=device)
 
     # Allocate c_tmp for fp32 reduce
-    if use_fp32_reduce and not use_atomic_add:
+    # NOTE: the kernel uses C_tmp for EVERY 8-bit GEMM (marlin_template.h:
+    # `if (w_type.size_bits() == 8 || (last || use_atomic_add))`), independent
+    # of use_atomic_add. Allocating a 0-byte buffer on the atomic-add path
+    # makes the kernel write past it (silent corruption at small M, illegal
+    # memory access at large M; observed on SM120).
+    if use_fp32_reduce:
         sms = current_arch().num_sms
         # max num of threadblocks is sms * 4
         max_c_tmp_size = min(
@@ -168,6 +174,15 @@ def moe_wna16_marlin_gemm(
         )
         if moe_block_size == 8:
             max_c_tmp_size *= 2
+        if os.environ.get("SGL_BIG_BUFS") == "1":
+            max_c_tmp_size *= 64
+        if os.environ.get("SGL_DBG_CTMP") == "1":
+            print(
+                f"[CTMP] size_n={size_n} sorted_len={sorted_token_ids.size(0)} "
+                f"block={moe_block_size} sms={sms} raw_min={min(size_n * sorted_token_ids.size(0), sms * 4 * moe_block_size * _MAX_THREAD_N)} "
+                f"final={max_c_tmp_size}",
+                flush=True,
+            )
         c_tmp = torch.empty(max_c_tmp_size, dtype=torch.float32, device=device)
     else:
         c_tmp = torch.empty(0, dtype=torch.float32, device=device)
