@@ -2599,7 +2599,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     def get_embed_and_head(self):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
-        head = self.lm_head.weight if self.pp_group.is_last_rank else None
+        # 2026-12-05 local patch: quantized (compressed-tensors) lm_head stores
+        # weight_packed/weight_scale/weight_shape and has no .weight attribute.
+        # Return head=None so the EAGLE/MTP draft worker keeps its own quantized
+        # head (loaded from ckpt) and, when available, shares the whole quantized
+        # module via set_lm_head_from_target instead of expecting a raw weight.
+        head = (
+            getattr(self.lm_head, "weight", None) if self.pp_group.is_last_rank else None
+        )
         return embed, head
 
     @torch.no_grad()
