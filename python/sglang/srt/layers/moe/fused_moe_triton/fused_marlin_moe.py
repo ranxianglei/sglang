@@ -1,3 +1,4 @@
+import os
 from typing import Optional
 
 import torch
@@ -12,6 +13,11 @@ from sglang.srt.utils import is_cuda
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cuda = is_cuda()
+
+# SGL_DBG local hooks (2026-12-05): env overrides for SM120 MoE-marlin bisection.
+# Default (unset) = upstream behavior; used only by qwen4-w8a16/moe_dbg.py runs.
+_SGL_FORCE_BLOCK_M = int(os.environ.get("SGL_FORCE_BLOCK_M", "0"))
+_SGL_FORCE_UNSORTED = os.environ.get("SGL_FORCE_UNSORTED", "0") == "1"
 
 if _is_cuda:
     from sgl_kernel import moe_sum_reduce
@@ -265,6 +271,23 @@ def fused_marlin_moe(
     for block_size_m in [8, 16, 32, 48, 64]:
         if M * topk / E / block_size_m < 0.9:
             break
+    # NOTE(2026-12-04, Qwen4-35B-A3B W8A16 on SM120): block_size_m=64
+    # (thread_m_blocks=4) over-commits shared memory on SM120, whose per-block
+    # optin smem is only ~99KB (shared_memory_per_block_optin=101376). The
+    # fixed B/S/reduction cache regions (which grow with thread_m_blocks) then
+    # leave a NEGATIVE budget for the A-tile region: sh_a_max_row < 0 in
+    # marlin_template.h, so the kernel stages A tiles past the allocation ->
+    # illegal __shared__ write at M>=~2048 (fault base 0x19000 ==
+    # shared_memory_per_multiprocessor=102400). H100 (228KB/block) never hits
+    # it. Cap at 48 (thread_m_blocks=3), where the layout fits (measured
+    # A_end=98048 < 101376). Only relax once the kernel guards the A budget.
+    if (
+        torch.cuda.get_device_properties(hidden_states.device).shared_memory_per_block_optin
+        < 163840
+    ):
+        block_size_m = min(block_size_m, 48)
+    if _SGL_FORCE_BLOCK_M:
+        block_size_m = _SGL_FORCE_BLOCK_M
 
     if global_num_experts == -1:
         global_num_experts = E
@@ -295,9 +318,17 @@ def fused_marlin_moe(
         max_workspace_size = (max(2 * N, K) // 64) * (
             sorted_token_ids.size(0) // block_size_m
         )
+        if os.environ.get("SGL_BIG_BUFS") == "1":
+            max_workspace_size *= 64
         device = hidden_states.device
-        sms = torch.cuda.get_device_properties(device).multi_processor_count
-        max_workspace_size = min(max_workspace_size, sms * 4)
+        # NOTE(2026-12-04, Qwen4-35B-A3B W8A16 on SM120): the previous code
+        # capped this at `sms * 4`, which is too small once the MoE GEMM runs
+        # with a large number of token-expert pairs (prefill). The kernel's
+        # spin-lock index `locks_off` (marlin_template.h init_slice) can reach
+        # well past sms*4; the undersized array is then read OOB (silent
+        # garbage), and that garbage drives wild shared/global writes
+        # (illegal memory access at M>=2048). Use the uncapped upstream-vLLM
+        # size (a few dozen KB even for M=4096) so locks_off stays in bounds.
         workspace = torch.zeros(
             max_workspace_size, dtype=torch.int, device=device, requires_grad=False
         )
@@ -314,11 +345,26 @@ def fused_marlin_moe(
         device=hidden_states.device,
         dtype=hidden_states.dtype,
     )
-    intermediate_cache13 = torch.empty(
-        (M * topk * max(gemm1_n, K),),
-        device=hidden_states.device,
-        dtype=hidden_states.dtype,
-    )
+    if os.environ.get("SGL_NAN_FILL") == "1":
+        intermediate_cache13 = torch.full(
+            (M * topk * max(gemm1_n, K),),
+            float("nan"),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+    elif os.environ.get("SGL_CACHE13_FILL"):
+        intermediate_cache13 = torch.full(
+            (M * topk * max(gemm1_n, K),),
+            float(os.environ["SGL_CACHE13_FILL"]),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+    else:
+        intermediate_cache13 = torch.empty(
+            (M * topk * max(gemm1_n, K),),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
     intermediate_cache1 = intermediate_cache13[: M * topk_ids.shape[1] * gemm1_n]
     intermediate_cache1 = intermediate_cache1.view(-1, gemm1_n)
     intermediate_cache3 = intermediate_cache13[: M * topk * K]
@@ -328,6 +374,19 @@ def fused_marlin_moe(
         hidden_states.dtype == torch.half
         or torch.cuda.get_device_capability(hidden_states.device)[0] >= 9
     ) and not (is_mxfp4_marlin or is_mxfp8_marlin)
+
+    # NOTE(sglang local, 2026-12-05, SM120 / RTX PRO 6000 Blackwell):
+    # The atomic-add C-accumulation path zeroes C with plain stores and does
+    # no release fence before the lock store; the waiter does a plain acquire.
+    # On SM120 a bf16x2 atomicAdd may land before the zero-init is visible
+    # (and the fresh torch.empty C buffer may hold non-finite stale bits),
+    # producing corrupted rows -> full garbage output on the Qwen4-35B-A3B
+    # W8A16 smoke (reproduces with and without NEXTN spec decode). Upstream
+    # vLLM always runs the fp32 C_tmp + barrier reduce path
+    # (use_atomic_add=False); align on SM120. This only affects the MoE op;
+    # dense models (e.g. qwen3.8 W8A16) use the separate Marlin Linear path.
+    if torch.cuda.get_device_capability(hidden_states.device) == (12, 0):
+        use_atomic_add = False
 
     intermediate_cache1 = moe_wna16_marlin_gemm(
         hidden_states,
@@ -348,8 +407,8 @@ def fused_marlin_moe(
         top_k=topk,
         mul_topk_weights=False,
         is_ep=expert_map is not None,
-        expert_ids_are_sorted=expert_map is None,
-        has_inactive_prefix_count=expert_map is None,
+        expert_ids_are_sorted=expert_map is None and not _SGL_FORCE_UNSORTED,
+        has_inactive_prefix_count=expert_map is None and not _SGL_FORCE_UNSORTED,
         b_q_type=scalar_type1,
         size_m=M,
         size_n=gemm1_n,
@@ -359,6 +418,13 @@ def fused_marlin_moe(
         use_fp32_reduce=True,
         is_zp_float=False,
     )
+    if os.environ.get("SGL_DBG_G1G2") == "1":
+        _c1 = intermediate_cache1.reshape(-1, gemm1_n).float()
+        print(f"[G1] rows={_c1.shape[0]} allnan_rows={(~torch.isfinite(_c1)).all(1).sum().item()} "
+              f"anynan_rows={(~torch.isfinite(_c1)).any(1).sum().item()}", flush=True)
+    _dump1 = os.environ.get("SGL_DUMP_CACHE1")
+    if _dump1:
+        torch.save(intermediate_cache1.reshape(-1, gemm1_n).detach().cpu(), _dump1)
 
     if activation == "silu" and is_gated and gemm1_alpha is not None:
         if clamp_limit is None:
@@ -391,6 +457,13 @@ def fused_marlin_moe(
         intermediate_cache2 = torch.square(F.relu(intermediate_cache1.view(-1, N)))
     else:
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
+    if os.environ.get("SGL_DBG_G1G2") == "1":
+        _c2 = intermediate_cache2.reshape(-1, N).float()
+        print(f"[SILU] rows={_c2.shape[0]} allnan_rows={(~torch.isfinite(_c2)).all(1).sum().item()} "
+              f"anynan_rows={(~torch.isfinite(_c2)).any(1).sum().item()}", flush=True)
+    _dump2 = os.environ.get("SGL_DUMP_CACHE2")
+    if _dump2:
+        torch.save(intermediate_cache2.reshape(-1, N).detach().cpu(), _dump2)
 
     # Gate-up is dead; the down GEMM defines inactive rows in the shared output.
     intermediate_cache3 = moe_wna16_marlin_gemm(
@@ -413,8 +486,8 @@ def fused_marlin_moe(
         mul_topk_weights=not no_combine or no_combine_keep_router_weight,
         zero_inactive_output=True,
         is_ep=expert_map is not None,
-        expert_ids_are_sorted=expert_map is None,
-        has_inactive_prefix_count=expert_map is None,
+        expert_ids_are_sorted=expert_map is None and not _SGL_FORCE_UNSORTED,
+        has_inactive_prefix_count=expert_map is None and not _SGL_FORCE_UNSORTED,
         b_q_type=scalar_type2,
         size_m=M * topk,
         size_n=K,
@@ -424,6 +497,11 @@ def fused_marlin_moe(
         use_fp32_reduce=True,
         is_zp_float=False,
     ).view(-1, topk, K)
+    if os.environ.get("SGL_DBG_G1G2") == "1":
+        _c3 = intermediate_cache3.reshape(-1, K).float()
+        print(f"[G2] rows={_c3.shape[0]} allnan_rows={(~torch.isfinite(_c3)).all(1).sum().item()} "
+              f"anynan_rows={(~torch.isfinite(_c3)).any(1).sum().item()} "
+              f"allnan_idx={(~torch.isfinite(_c3)).all(1).nonzero().flatten().tolist()[:40]}", flush=True)
 
     if no_combine:
         return intermediate_cache3
