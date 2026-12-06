@@ -26,6 +26,19 @@ rows straight from a host pointer. Two backends provide that pointer:
     page-cache folios and the table would otherwise creep towards full
     residency (see ``PleFileRssTrimmer``).
 
+``shared``
+    The ``file`` backend's shared ``mmap`` plus ``cudaHostRegister`` on the
+    mapping: the physical pages live in one file (shared by every process that
+    maps it), while registration pins them so the gather kernel reads them via
+    zero-copy DMA exactly like ``pinned`` -- no per-row page faults. Use it to
+    let several servers on one host that load the *same* PLE table (e.g. two
+    Qwen4-Exp checkpoints whose n-gram embeddings are byte-identical) share one
+    physical copy instead of one per server. The table file lives in
+    ``$SGLANG_QWEN4_PLE_SHARED_DIR`` (not per-checkpoint) and is keyed by
+    shape/dtype/tag only: sharing is only safe when every mapping writes the
+    same bytes, which the weight loader guarantees as long as the checkpoints'
+    PLE tables are identical.
+
 This module has no Triton or CUDA-kernel imports so that its allocator and
 prefetcher can be unit-tested on CPU.
 """
@@ -52,7 +65,7 @@ _WILLNEED_FAILED = False
 _SMAPS_HEADER = re.compile(r"^([0-9a-f]+)-([0-9a-f]+) ")
 _SMAPS_RSS = re.compile(r"^Rss:\s+(\d+) kB")
 
-PLE_OFFLOAD_BACKENDS = ("pinned", "file")
+PLE_OFFLOAD_BACKENDS = ("pinned", "file", "shared")
 
 # cudaDeviceAttr enum values (cuda_runtime_api.h).
 _CUDA_DEV_ATTR_PAGEABLE_MEMORY_ACCESS = 88
@@ -249,6 +262,8 @@ def allocate_ple_host_table(
         if torch.version.cuda is not None:
             return _alloc_cuda_host_table(tuple(shape), dtype)
         return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
+    if backend == "shared":
+        return _alloc_shared_host_table(tuple(shape), dtype, table_dir, tag)
 
     numel = 1
     for d in shape:
@@ -354,6 +369,16 @@ def default_ple_table_dir(model_path: str) -> str:
     """``$SGLANG_QWEN4_PLE_FILE_DIR/<model path>``, one directory per checkpoint."""
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(model_path).rstrip("/")).strip("_")
     return os.path.join(envs.SGLANG_QWEN4_PLE_FILE_DIR.get(), safe or "model")
+
+
+def default_ple_shared_dir() -> str:
+    """``$SGLANG_QWEN4_PLE_SHARED_DIR``: one directory for ALL checkpoints.
+
+    The ``shared`` backend must not key its directory by model path -- that is
+    exactly what makes two servers map the same file (and thus the same
+    physical pages). Set the env to split tables that must not be shared.
+    """
+    return envs.SGLANG_QWEN4_PLE_SHARED_DIR.get()
 
 
 def ple_table_file_name(
@@ -501,6 +526,72 @@ def _alloc_cuda_host_table(shape: tuple, dtype: torch.dtype) -> torch.Tensor:
         alloc=lambda nbytes: cudart.cudaHostAlloc(nbytes).value,
         free=lambda ptr: cudart.cudaFreeHost(ctypes.c_void_p(ptr)),
     )
+
+
+def _alloc_shared_host_table(
+    shape: tuple, dtype: torch.dtype, table_dir: Optional[str], tag: Optional[str]
+) -> torch.Tensor:
+    """One physical copy of the table, shared by every process that maps it.
+
+    The ``file`` backend's shared ``mmap`` plus ``cudaHostRegister``: the pages
+    live in a single file under ``$SGLANG_QWEN4_PLE_SHARED_DIR`` and registration
+    pins them, so the gather kernel reads the table exactly like the ``pinned``
+    backend (zero-copy DMA, no per-row faults) while ``N`` servers on one host
+    hold ``1`` copy of the bytes instead of ``N``.
+
+    Sharing is only correct when every mapping writes the same bytes -- i.e. the
+    checkpoints' PLE tables are byte-identical (true across quantizations that
+    leave ``ple.*`` untouched, which is the Qwen4-Exp default).
+
+    Deliberately does NOT set ``_sglang_ple_file_path``: no prefetcher, RSS
+    trimmer or host staging is wanted for a fully resident, pinned table.
+    """
+    if torch.version.cuda is None:
+        raise ValueError(
+            "--ple-offload-backend shared requires a CUDA build (cudaHostRegister)."
+        )
+    numel = 1
+    for d in shape:
+        numel *= int(d)
+    nbytes = numel * torch.empty(0, dtype=dtype).element_size()
+    table_dir = os.path.expanduser(table_dir or default_ple_shared_dir())
+    os.makedirs(table_dir, exist_ok=True)
+    path = os.path.join(table_dir, ple_table_file_name(shape, dtype, tag))
+    # Create-if-absent WITHOUT truncating: two servers cold-booting together
+    # must not clobber each other's table. O_CREAT (no O_TRUNC) opens the same
+    # inode from every process; ftruncate only grows a short/absent file to the
+    # exact table size, never shrinks a populated one. The weight loader then
+    # writes byte-identical data through the shared mapping, so concurrent
+    # writers agree.
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    try:
+        if os.fstat(fd).st_size != nbytes:
+            os.ftruncate(fd, nbytes)
+    finally:
+        os.close(fd)
+    storage = torch.from_file(path, shared=True, size=nbytes, dtype=torch.uint8)
+    table = storage.view(dtype).view(*[int(d) for d in shape])
+    from sglang.srt.distributed.device_communicators.cuda_wrapper import (
+        CudaRTLibrary,
+    )
+
+    try:
+        CudaRTLibrary().cudaHostRegister(table.data_ptr(), nbytes)
+    except Exception as exc:
+        raise RuntimeError(
+            f"PLE table: shared backend could not pin {path} "
+            f"({nbytes / 2**30:.1f} GiB) with cudaHostRegister: {exc}. "
+            "Falling back is not safe (the kernel would fault per row); use "
+            "--ple-offload-backend pinned for a private copy."
+        ) from exc
+    logger.info(
+        "PLE table: shared file %s (%.1f GiB, %s) + cudaHostRegister -- "
+        "servers mapping this file share one physical copy",
+        path,
+        nbytes / 2**30,
+        dtype,
+    )
+    return table
 
 
 def _libc() -> Optional[ctypes.CDLL]:
