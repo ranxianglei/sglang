@@ -1269,8 +1269,13 @@ class ExecOffload(msgspec.Struct):
             "directly; use it on unified-memory devices (e.g. GB10 / DGX Spark) "
             "where pinned host memory comes out of the same pool as the model "
             "weights. Requires a device that reports "
-            "cudaDevAttrPageableMemoryAccess (GB10, or HMM).",
-            choices=["pinned", "file"],
+            "cudaDevAttrPageableMemoryAccess (GB10, or HMM). 'shared' maps one "
+            "file under $SGLANG_QWEN4_PLE_SHARED_DIR and pins it "
+            "(cudaHostRegister), so several servers loading byte-identical PLE "
+            "tables hold a single physical copy while keeping pinned-speed "
+            "gathers; the file is keyed by shape/dtype/tag only, so only point "
+            "it at checkpoints whose PLE tables are identical.",
+            choices=["pinned", "file", "shared"],
         ),
     ] = "pinned"
     ple_offload_dir: A[

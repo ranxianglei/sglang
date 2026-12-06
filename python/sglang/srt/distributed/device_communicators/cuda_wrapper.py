@@ -100,6 +100,12 @@ class CudaRTLibrary:
         ),
         # cudaError_t cudaFreeHost ( void* ptr )
         Function("cudaFreeHost", cudaError_t, [ctypes.c_void_p]),
+        # cudaError_t cudaHostRegister ( void* ptr, size_t size, unsigned int flags )
+        Function(
+            "cudaHostRegister",
+            cudaError_t,
+            [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint],
+        ),
         # ​cudaError_t cudaMemset ( void* devPtr, int  value, size_t count )
         Function(
             "cudaMemset", cudaError_t, [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
@@ -183,6 +189,13 @@ class CudaRTLibrary:
 
     def cudaFreeHost(self, ptr: ctypes.c_void_p) -> None:
         self.CUDART_CHECK(self.funcs["cudaFreeHost"](ptr))
+
+    def cudaHostRegister(self, ptr: int, size: int, flags: int = 0) -> None:
+        # Pin an existing (e.g. mmap'd) host buffer so the GPU can read it via
+        # zero-copy DMA. Used by the shared PLE table backend.
+        self.CUDART_CHECK(
+            self.funcs["cudaHostRegister"](ctypes.c_void_p(ptr), size, flags)
+        )
 
     def cudaMemset(self, devPtr: ctypes.c_void_p, value: int, count: int) -> None:
         self.CUDART_CHECK(self.funcs["cudaMemset"](devPtr, value, count))
