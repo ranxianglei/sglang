@@ -5,13 +5,13 @@
 # sglang 1.0.1.dev554+, branch ours/qwen4-w8a16). Every knob can be overridden
 # via environment variables; defaults match the reference deployment:
 #
-#   MODEL=/path/to/qwen4-35b-a3b-w8a16-v2 PORT=8399 bash scripts/serve_qwen4_w8a16.sh
+#   MODEL=/path/to/qwen4-35b-a3b-w8a16-v3 PORT=8399 bash scripts/serve_qwen4_w8a16.sh
 #
 # See docs/qwen4_w8a16.md for VRAM/host-memory sizing, systemd examples and
 # troubleshooting.
 set -euo pipefail
 
-MODEL="${MODEL:-/mnt/8t/models/qwen4-35b-a3b-w8a16-v2}"
+MODEL="${MODEL:-/mnt/8t/models/qwen4-35b-a3b-w8a16-v3}"
 SERVED_NAME="${SERVED_NAME:-qwen4-35b-a3b}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8399}"

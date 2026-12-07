@@ -9,20 +9,24 @@
 - MoE 3D fused experts 拆成 per-expert 2D (CT 标准 MoE 布局, sglang Marlin MoE 直接加载):
     mlp.experts.gate_up_proj.weight [E,2I,H] -> experts.{e}.gate_proj / up_proj 各 [I,H]
     mlp.experts.down_proj.weight    [E,H,I]  -> experts.{e}.down_proj [H,I]
-- v2 (2026-12-05): lm_head 也量化 (性能: head bf16 读占解码 ~19.6%)
-- 保持 bf16 (不量化): 整个 ple.*, visual, mtp, embed_tokens,
-  GDN in_proj_a/b / conv1d / A_log / dt_bias / norm, hyper_connection,
-  mlp.gate, shared_expert_gate, indexer 的 layernorm, self_attn q_norm/k_norm
-  (quantization_config.ignore 与之一致)
+- v3 (2026-12-07): 只 int8 量化 MoE 路由专家(experts)。GDN/QSA/shared_expert/lm_head
+  全部留 bf16——v2 把 GDN 三大投影(in_proj_qkv/z/out)量成 int8 是 8399 质量下降的
+  头号嫌疑(8299 gdnbf16 先例: GDN int8 损伤标准题库测不出, 只能真实负载主观判别);
+  lm_head 量化省的是解码带宽(~19.6%)但属最敏感层。v3 用质量换回这部分, 代价是显存
+  比 v2 多占 ~2GB(GDN/QSA/shared/lm_head 回 bf16); 解码速度服务端实测与 v2 基本持平
+  (单流 N=1 ~260 tok/s, lm_head/GDN 回 bf16 增的带宽未成瓶颈), 干净无载 A/B 待重测。
+- 保持 bf16 (不量化): GDN(linear_attn.*)、QSA(self_attn.*)、shared_expert.*、lm_head、
+  整个 ple.*、visual、mtp、embed_tokens、mlp.gate(router)、shared_expert_gate、
+  各 norm / conv1d / A_log / dt_bias / hyper_connection
+  (quantization_config.ignore 与之一致; targets 去掉 "lm_head" 使 head 走 bf16 路径)
 """
 import json, os, sys, time, shutil
 import torch
 from safetensors.torch import load_file, save_file
 
 SRC = "/mnt/8t/models/qwen4-35b-a3b"
-# v2 = v1 + lm_head 也 int8 量化(2026-12-05 性能优化: lm_head bf16 读 1.017GB/次×3次/步
-# = ~19.6% 解码时间, int8 减半)。v1 目录 /mnt/8t/models/qwen4-35b-a3b-w8a16 保留回退。
-DST = "/mnt/8t/models/qwen4-35b-a3b-w8a16-v2"
+# v3 = 只量化 MoE 路由专家, 其余全 bf16(GDN/QSA/shared/lm_head)。v1/v2 目录保留回退。
+DST = "/mnt/8t/models/qwen4-35b-a3b-w8a16-v3"
 G = 128  # group size
 
 def quantize_2d(w: torch.Tensor):
@@ -47,19 +51,9 @@ def quantize_2d(w: torch.Tensor):
     return packed.contiguous(), scale.reshape(N, K // G).to(torch.bfloat16).contiguous(), \
            torch.tensor([N, K], dtype=torch.int64)
 
-QUANT_2D = (
-    ".linear_attn.in_proj_qkv.weight",
-    ".linear_attn.in_proj_z.weight",
-    ".linear_attn.out_proj.weight",
-    ".self_attn.q_proj.weight",
-    ".self_attn.k_proj.weight",
-    ".self_attn.v_proj.weight",
-    ".self_attn.o_proj.weight",
-    ".self_attn.indexer.index_qk_proj.weight",
-    ".mlp.shared_expert.gate_proj.weight",
-    ".mlp.shared_expert.up_proj.weight",
-    ".mlp.shared_expert.down_proj.weight",
-)
+# v3: 不再量化任何 2D 张量(GDN/QSA/shared_expert 全留 bf16)。留空 => 下方 QUANT_2D
+# 分支不触发, 这些张量全部走 else 原样拷贝。只有 MoE 路由专家(下面 experts 分支)被量化。
+QUANT_2D = ()
 
 stats = {"quantized": 0, "copied": 0, "bytes_in": 0, "bytes_out": 0}
 
@@ -83,9 +77,10 @@ def main():
                 "format": "pack-quantized",
                 "input_activations": None,
                 "output_activations": None,
-                # lm_head 必须按名字进 targets: get_lm_head_scheme 只认名字命中
-                # (module-type "Linear" 不参考), 否则 head 留在 bf16 路径。
-                "targets": ["Linear", "lm_head"],
+                # v3: targets 去掉 "lm_head" -> get_lm_head_scheme 无名字 target 可命中,
+                # head 走 bf16(compressed_tensors.py:1271 返回 None)。"Linear" 保留, MoE
+                # 专家经 _add_fused_moe_to_target_scheme_map 由 "Linear"->"FusedMoE" 命中。
+                "targets": ["Linear"],
                 "weights": {
                     "actorder": None, "block_structure": None, "dynamic": False,
                     "group_size": G, "num_bits": 8, "observer": "memoryless_minmax",
@@ -100,9 +95,10 @@ def main():
             "re:^mtp.*",
             "re:.*mtp.*",
             "re:.*visual.*",
-            "re:.*linear_attn[.]in_proj_a$",
-            "re:.*linear_attn[.]in_proj_b$",
             "re:.*ple[.].*",
+            "re:.*linear_attn[.].*",
+            "re:.*self_attn[.].*",
+            "re:.*shared_expert[.].*",
         ],
         "kv_cache_scheme": None,
         "quant_method": "compressed-tensors",
@@ -165,17 +161,6 @@ def main():
                 _pfx = name[: -len("down_proj")]
                 new_map_names += [_pfx + f"{e}.down_proj{sfx}" for e in range(E)
                                   for sfx in (".weight_packed", ".weight_scale", ".weight_shape")]
-            elif name == "lm_head.weight":
-                # v2: head 也量化 (targets 按名字命中 + ignore 已移除)。
-                # 布局同普通 Linear: lm_head.weight_packed/.weight_scale/.weight_shape
-                base = name[: -len(".weight")]
-                packed, scale, shape = quantize_2d(w)
-                out[base + ".weight_packed"] = packed
-                out[base + ".weight_scale"] = scale
-                out[base + ".weight_shape"] = shape
-                stats["quantized"] += 1
-                new_map_names += [base + s for s in (".weight_packed", ".weight_scale", ".weight_shape")]
-                weight_map.pop(name, None)
             else:
                 out[name] = w
                 stats["copied"] += 1

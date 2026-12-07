@@ -25,9 +25,17 @@
 
 1. **本仓库分支** `ours/qwen4-w8a16`(代码)。
 2. **裁切脚本** `scripts/quantize_qwen4_w8a16.py`(从官方 BF16 重裁时用;与已发布 checkpoint 逐字节同源)。
-3. **checkpoint** `qwen4-35b-a3b-w8a16-v2`(磁盘 75GiB,33 分片 safetensors)。
+3. **checkpoint** `qwen4-35b-a3b-w8a16-v3`(磁盘 77GiB,33 分片 safetensors;**仅 MoE 专家 int8,其余全 bf16**)。
 
-⚠️ 绑定关系:checkpoint 用了本 fork 才认识的编码约定和加载补丁,**单独给 checkpoint 或单独给 fork 都跑不起来**;v2 与 v1 的区别只是 lm_head 是否量化,v2 快 15–19%,一律用 v2。
+⚠️ 绑定关系:checkpoint 用了本 fork 才认识的编码约定和加载补丁,**单独给 checkpoint 或单独给 fork 都跑不起来**。
+
+**版本沿革(都用同一裁切脚本,改 config 即可复现)**:
+
+| 版本 | 量化范围 | 磁盘 | 说明 |
+|---|---|---|---|
+| v1 | 除 mtp/visual/ple/GDN(in_proj_a/b) 外全 int8 | 76GiB | 首版 |
+| v2 | v1 + GDN(in_proj_qkv/z/out) + QSA + shared_expert + lm_head 都 int8 | 75GiB | 比 v1 快 15–19%(提速主要来自 lm_head int8,投机解码每步多读 head) |
+| **v3(当前推荐)** | **只 MoE 专家 int8,GDN/QSA/shared/lm_head 全 bf16** | 77GiB | 修 v2 质量问题:GDN 三大投影 int8 会损伤质量(标准题库测不出,真实 agent 负载才显形,同 8299 gdnbf16 先例)。代价:显存比 v2 多 ~2GB;decode 速度实测与 v2 基本持平(单流 ~260 tok/s,lm_head/GDN 回 bf16 增的带宽未成瓶颈)。收益主体不变——MoE 专家占上卡权重 ~89%,只量它就吃掉几乎全部显存收益 |
 
 ## 3. 裁切格式规范(自定义部分,重点)
 
@@ -43,8 +51,8 @@
 - 量化:`q = clamp(round(x/scale), -127, 127) + 128`,对称、per-group-128,observer=memoryless_minmax。
 - **别的引擎(vLLM/transformers)按标准 signed int8 读我们的文件,负权重会全部出错** —— 这就是"格式自定义、不通用"的那一半。
 - MoE 融合专家已拆成 CT 标准 per-expert 2D:`[E,2I,H] gate_up_proj` → 每专家 `gate_proj/up_proj [I,H]`;`[E,H,I] down_proj` → 每专家 `[H,I]`。
-- `lm_head.weight` 也量化了(v2),张量名 `lm_head.weight_packed/.weight_scale/.weight_shape`。
-- `config.json` 里 `quantization_config.ignore`(保持 bf16 不量化的层):`re:^mtp.*`、`re:.*mtp.*`、`re:.*visual.*`、GDN 的 `linear_attn.in_proj_a/in_proj_b`、`re:.*ple[.].*`;另有 embed_tokens、GDN conv1d/A_log/dt_bias/norm、hyper_connection、mlp.gate、shared_expert_gate、indexer layernorm、q_norm/k_norm 等小件全保持 bf16(脚本 docstring 有完整名单)。
+- **v3 只量化 MoE 专家**:`experts.{i}.gate_proj/up_proj/down_proj`(每专家 `[I,H]`/`[H,I]` → `weight_packed`)。其余张量(GDN `linear_attn`、QSA `self_attn`、`shared_expert`、`lm_head`、`mlp.gate` 路由、embed、MTP、visual、PLE)一律原样 bf16。v2 曾把 lm_head 也量化(`lm_head.weight_packed/...`),v3 不再量。
+- `config.json` 的 `quantization_config`:顶层 `format=pack-quantized`;`config_groups.group_0.targets=["Linear"]`(v2 是 `["Linear","lm_head"]`);`ignore`(保持 bf16 不量化的层,正则):`re:^mtp.*`、`re:.*mtp.*`、`re:.*visual.*`、`re:.*ple[.].*`、`re:.*linear_attn[.].*`(整个 GDN)、`re:.*self_attn[.].*`(整个 QSA)、`re:.*shared_expert[.].*`(共享专家)。v2 的 ignore 只挡 mtp/visual/ple + GDN 的 `in_proj_a$`/`in_proj_b$`,GDN 三大投影/QSA/shared/lm_head 都被 v2 量了——这正是 v2 质量问题的来源。
 
 ## 4. 裁切脚本用法(从官方 BF16 重裁)
 
@@ -57,7 +65,7 @@ python3 scripts/quantize_qwen4_w8a16.py
 # 参考耗时:SSD 机器全程十几分钟;结束打印 quantized/copied 统计和 dst 总大小
 ```
 
-- 脚本是**原样保留**的生产版本(路径硬编码在 22-25 行),保证与已发布 v2 checkpoint 可复现地一致。
+- 脚本是**原样保留**的生产版本(路径硬编码在 22-25 行 SRC/DST,config 在 ~100 行),保证与已发布 v3 checkpoint 可复现地一致。改版本只需调 `targets` 和 `ignore`(见 §2 版本沿革)。
 - 官方 BF16 来源:ModelScope `Qwen/Qwen4-35B-A3B`。
 - 重裁完自检:用 `scripts/serve_qwen4_w8a16.sh` 起服务跑几条对话,确认输出正常(见 §7 冒烟)。
 
@@ -66,7 +74,7 @@ python3 scripts/quantize_qwen4_w8a16.py
 ### 快速启动
 
 ```bash
-MODEL=/path/to/qwen4-35b-a3b-w8a16-v2 PORT=8399 \
+MODEL=/path/to/qwen4-35b-a3b-w8a16-v3 PORT=8399 \
   bash scripts/serve_qwen4_w8a16.sh
 ```
 
@@ -98,7 +106,7 @@ Environment=SGLANG_QWEN4_PLE_SHARED_DIR=/dev/shm/ple-shared
 Environment=HTTP_PROXY=
 Environment=HTTPS_PROXY=
 ExecStart=/path/to/venv/bin/python -m sglang.launch_server \
-  --model-path /path/to/qwen4-35b-a3b-w8a16-v2 \
+  --model-path /path/to/qwen4-35b-a3b-w8a16-v3 \
   --served-model-name qwen4-35b-a3b \
   --port 8399 --host 0.0.0.0 --trust-remote-code \
   --reasoning-parser qwen4 --tool-call-parser qwen4 \
@@ -124,13 +132,15 @@ SM120 消费级/工作站 Blackwell(RTX 5090、RTX PRO 6000)还要加 `Environme
 
 **显存(96GB 卡,mem-fraction 0.85 实测)**:
 
-| 项 | 大小 |
+| 项 | 大小(v3 实测) |
 |---|---|
-| 主权重(int8 化的 348 个张量 + bf16 保留件) | 35.57 GB |
+| 主权重(MoE 专家 int8 + GDN/QSA/shared/lm_head bf16) | 37.34 GB |
 | MTP 草稿层(bf16) | 3.39 GB |
-| KV 池(fp4_e4m3_block16) | ~358 万 token |
-| CUDA graphs(prefill+verify) | ~2.8 GB |
-| 启动后余量 | ~9.5 GB |
+| KV 池(fp4_e4m3_block16) | ~337 万 token(3370176) |
+| CUDA graphs(prefill 2.30 + verify 1.46) | ~3.76 GB |
+| 图捕获后余量(avail) | ~11.9 GB |
+
+> v3 比 v2 主权重多 ~1.8 GB(GDN/QSA/shared/lm_head 回 bf16),KV 池相应少 ~21 万 token;96GB 卡上余量仍充足,无需调 mem-fraction。
 
 - **H20 / H800 / RTX PRO 6000(96GB)**:✅ 直接跑,上表即实测。
 - **RTX 5090(32GB)**:❌ 单卡装不下——光权重就 39GB。要么双卡 `--tp 2` 自己调参(未验证),要么换小模型。
@@ -163,7 +173,7 @@ curl -s http://127.0.0.1:8399/v1/chat/completions -H 'Content-Type: application/
 
 | 症状 | 原因 | 处理 |
 |---|---|---|
-| 输出乱码、胡言乱语 | checkpoint 字节编码(+128)与内核不匹配 | 确认 fork 含 `50632a4ece`;确认 checkpoint 是本脚本产的 v2 |
+| 输出乱码、胡言乱语 | checkpoint 字节编码(+128)与内核不匹配 | 确认 fork 含 `50632a4ece`;确认 checkpoint 是本脚本产的 v3 |
 | SM120 上 MoE 输出 NaN | 旧 Marlin 内核 block_size_m=64 挤爆 shared memory | 同上,fork 已修 |
 | 启动 `AttributeError: lm_head.weight` | fork 太老,无 lm_head int8 补丁 | 合入 `8d8d2bedc0` 或拉最新分支 |
 | 启动 OOM(分配 2.2GiB 失败) | mem-fraction 0.90 余量不够 | 降到 0.85 或更低 |
@@ -174,14 +184,18 @@ curl -s http://127.0.0.1:8399/v1/chat/completions -H 'Content-Type: application/
 
 ## 9. 性能与质量参考(RTX PRO 6000 Blackwell 96GB 实测)
 
-| 指标 | 数值 |
-|---|---|
-| 单流 decode | ~257 tok/s(v2 比 v1 快 15–19%,差距来自 lm_head int8) |
-| 64 并发聚合吞吐 | ~2400 tok/s |
-| prefill | 20–21K tok/s(500W 功耗帽下) |
-| MTP 投机解码 | accept rate 0.58,accept length 2.74 |
-| KV 池 | ~358 万 token(0.85 时) |
-| 量化质量 | checkpoint 全量专家张量反量化 vs BF16,max 相对误差 0.4%;任务级评测未做 |
+v3 实测(2026-12-07,服务端指标。**注意:测量时 8399 有 eWork 实时并发负载 4–7 路**,单流数字取自干净的 N=1 采样,聚合吞吐为多样本均值):
+
+| 指标 | v3 数值 | 对比 v2 档案 |
+|---|---|---|
+| 单流 decode(N=1 服务端 gen throughput) | ~260 tok/s | 与 v2(210–257)持平略高 |
+| 聚合吞吐(随并发) | N=4:~644 / N=6:~805 tok/s | ≥ v2 档案(N=4:600) |
+| MTP 投机解码 | accept rate 0.46–0.60,accept len 2.4–2.8 | 同 v2(0.38–0.68),投机解码健康 |
+| prefill | 500W 功耗帽下与 v2 相当 | 持平 |
+| KV 池 | ~337 万 token(0.85 时) | 略少于 v2(~358 万),权重更大所致 |
+| 量化质量 | **任务级探针全过**(数学/逻辑/可执行代码/工具调用/长上下文 needle/15 步网格追踪),答案与 BF16(8499)一致,仅措辞差异 | v2 的 GDN/QSA/lm_head int8 有质量隐患(标准题库测不出),v3 已消除 |
+
+> ⚠️ 干净的无载 A/B(v3 vs v2 的 fixed/并发曲线)需在 8399 无实时流量的窗口重测。测量期间 `bench.py single` 读出的 96–137 tok/s 是 **eWork 并发争用下的每请求速度**,**不代表空载单流**——空载单流见上表 ~260。
 
 ## 10. 许可
 
