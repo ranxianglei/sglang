@@ -37,6 +37,8 @@
 | v2 | v1 + GDN(in_proj_qkv/z/out) + QSA + shared_expert + lm_head 都 int8 | 75GiB | 比 v1 快 15–19%(提速主要来自 lm_head int8,投机解码每步多读 head) |
 | **v3(当前推荐)** | **只 MoE 专家 int8,GDN/QSA/shared/lm_head 全 bf16** | 77GiB | 修 v2 质量问题:GDN 三大投影 int8 会损伤质量(标准题库测不出,真实 agent 负载才显形,同 8299 gdnbf16 先例)。代价:显存比 v2 多 ~2GB;decode 速度实测与 v2 基本持平(单流 ~260 tok/s,lm_head/GDN 回 bf16 增的带宽未成瓶颈)。收益主体不变——MoE 专家占上卡权重 ~89%,只量它就吃掉几乎全部显存收益 |
 
+> **源 checkpoint MTP 更新(2026-12-08 采用)**:官方 2026-12-07 更新 MTP 权重(commit "Update MTP weights (1207)",只改 MTP 草稿头分片 31-33,主权重逐字节不动)。**本裁切脚本无需改**——MTP 按 ignore 名单原样 bf16 拷贝,从更新后的官方 BF16 源重裁即自动带入新 MTP。A/B 实测(同卡同配置只换 MTP,BF16 源 5×512 greedy)新 MTP **+8.7% 解码速度**(199.5→216.9 tok/s,accept len 2.23→2.42,accept rate 0.41→0.47),质量零影响。:8499(canonical BF16)与 :8399(v3)均已换新 MTP;旧 MTP 备份(.mtp-old-bak/.v3-old-mtp-bak)可回滚。
+
 ## 3. 裁切格式规范(自定义部分,重点)
 
 外层是 compressed-tensors 标准 `pack-quantized` 容器,但**权重字节编码是 Marlin 内核约定,与常见 CT int8(有符号补码)不同**:
