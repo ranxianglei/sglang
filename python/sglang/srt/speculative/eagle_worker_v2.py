@@ -416,6 +416,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     def init_lm_head(self):
         from sglang.srt.lora.layers import unwrap_lora_layer
 
+        self._maybe_quantize_target_lm_head()
         embed, head = self._resolve_shared_embed_and_head()
         target_lm_head = unwrap_lora_layer(
             getattr(self.target_worker.model_runner.model, "lm_head", None)
@@ -479,6 +480,31 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         draft_model.lm_head = make_nvfp4_draft_lm_head(head)
         self.draft_lm_head_nvfp4 = True
+
+    def _maybe_quantize_target_lm_head(self) -> None:
+        """Experiment 2026-12-17 (env-gated, off by default): give the TARGET model a
+        dual-mode NVFP4 lm_head so decode/verify head reads cost ~0.29 GB instead of
+        ~1.02 GB. Runs before _resolve_shared_embed_and_head so the draft gate below
+        still sees a BF16 .weight and gets its own private NVFP4 copy -- bit-identical
+        quantization of the same source, so draft and target decode heads match."""
+        if not envs.SGLANG_ENABLE_SM120_TARGET_LM_HEAD_NVFP4.get():
+            return
+        from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
+        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+
+        model = self.target_worker.model_runner.model
+        head = getattr(model, "lm_head", None)
+        if (
+            sm120_qwen_request_rows() == 0
+            or not isinstance(head, ParallelLMHead)
+            or getattr(head.weight, "dtype", None) != torch.bfloat16
+        ):
+            return
+        from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+            make_nvfp4_target_lm_head,
+        )
+
+        model.lm_head = make_nvfp4_target_lm_head(head)
 
     def refresh_weight_copies(self) -> None:
         """Re-derive the draft's NVFP4 lm_head from the target's current head."""

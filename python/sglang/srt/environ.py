@@ -325,6 +325,11 @@ class Envs:
     SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
+    # Qwen on SM120 (experiment 2026-12-17, off by default): give the TARGET a
+    # dual-mode lm_head -- decode/verify rows run an NVFP4 Marlin copy, prefill-sized
+    # rows keep the original BF16 GEMM. The target head defines output quality, so
+    # this trades a little logit fidelity for head-read bandwidth.
+    SGLANG_ENABLE_SM120_TARGET_LM_HEAD_NVFP4 = EnvBool(False)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized

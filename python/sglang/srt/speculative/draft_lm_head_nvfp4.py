@@ -132,3 +132,63 @@ def refresh_nvfp4_draft_lm_head(head: nn.Module, weight: torch.Tensor) -> None:
     marlin = _marlin_nvfp4(weight)
     for name in _MARLIN_PARAMS:
         getattr(head, name).data.copy_(getattr(marlin, name).data)
+
+
+class Nvfp4Bf16DualLmHeadMethod(QuantizeMethodBase):
+    """Dual-mode target head (experiment 2026-12-17): small-row forwards (decode /
+    speculative verify) run the packed NVFP4 Marlin copy; rows above the threshold
+    (prefill chunks) run the original BF16 weight GEMM so TTFT keeps cuBLAS.
+    CUDA graphs bake one branch per capture because x.shape[0] is static there."""
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if x.shape[0] <= layer.nvfp4_row_threshold:
+            return apply_fp4_marlin_linear(
+                input=x,
+                weight=layer.weight_fp4,
+                weight_scale=layer.weight_scale_fp4,
+                weight_global_scale=layer.weight_global_scale_fp4,
+                workspace=layer.workspace_fp4,
+                size_n=layer.output_size_per_partition,
+                size_k=layer.input_size_per_partition,
+                bias=bias,
+            )
+        return torch.nn.functional.linear(x, layer.weight, bias)
+
+
+def make_nvfp4_target_lm_head(source: nn.Module, *, row_threshold: int = 512) -> nn.Module:
+    """A copy of `source` (a BF16 ParallelLMHead) that KEEPS its BF16 weight (the
+    prefill path and the draft's private-NVFP4 gate both read it) and adds an NVFP4
+    Marlin copy used for rows <= `row_threshold`. Decode graphs stay well below the
+    default 512 (max_running_requests 64 x 4 draft tokens = 256).
+
+    NOTE: refresh_weight_copies re-quantizes the draft from source.weight but does
+    not refresh this module's NVFP4 copy; fine for static inference serving."""
+    weight = source.weight.data
+    head = copy.copy(source)
+    head._parameters = dict(source._parameters)
+    head._buffers = dict(source._buffers)
+    head._modules = {}
+    # The target's quant config (if any) does not describe this dual-mode copy.
+    head.quant_config = None
+    marlin = _marlin_nvfp4(weight)
+    head.weight_fp4 = marlin.weight
+    head.weight_scale_fp4 = marlin.weight_scale
+    head.weight_global_scale_fp4 = marlin.weight_global_scale
+    head.workspace_fp4 = marlin.workspace
+    head.nvfp4_row_threshold = row_threshold
+    head.output_size_per_partition, head.input_size_per_partition = weight.shape
+    head.quant_method = Nvfp4Bf16DualLmHeadMethod()
+    logger.info(
+        "Target lm_head NVFP4 dual-mode enabled: %s rows, BF16 %.2f GB kept for "
+        "prefill rows > %d, NVFP4 %.2f GB for decode/verify.",
+        weight.shape[0],
+        weight.numel() * weight.element_size() / 1e9,
+        row_threshold,
+        (head.weight_fp4.numel() * 4 + head.weight_scale_fp4.numel()) / 1e9,
+    )
+    return head
