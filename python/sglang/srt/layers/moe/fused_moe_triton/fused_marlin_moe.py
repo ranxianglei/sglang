@@ -150,12 +150,18 @@ def swiglu_limit_func(
 
 
 def _use_nvfp4_moe_lowm_sm120(hidden_states: torch.Tensor) -> bool:
-    """Qwen models on SM120 serving one request: its 2..8 speculative verify tokens."""
+    """Qwen models on SM120: 2..8 speculative verify tokens.
+
+    EXPERIMENT (2026-12-19): widened from min(8, sm120_qwen_request_rows()) [single-request
+    c=1 only, cap=4] up to the kernel's MAX_TOKENS=8 so c=2 (8 verify rows) also uses the
+    fused lowm kernel instead of the generic Marlin path. Revert with:
+      git -C /home/dog/tmp/model/sglang-qwen4-tip checkout -- python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py
+    """
     from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
 
     m = hidden_states.shape[0]
     return (
-        2 <= m <= min(8, sm120_qwen_request_rows())
+        2 <= m <= 8
         and hidden_states.is_cuda
         and hidden_states.dtype == torch.bfloat16
         and hidden_states.is_contiguous()
