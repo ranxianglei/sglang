@@ -616,7 +616,11 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
         and not get_exec().deterministic.enable_deterministic_inference
         and any(arch.startswith("Qwen") for arch in model_architectures)
     ):
-        _sm120_qwen_request_rows = get_spec().speculative_num_draft_tokens or 1
+        _sm120_qwen_request_rows = (
+            envs.SGLANG_SM120_QWEN_REQUEST_ROWS.get()
+            or get_spec().speculative_num_draft_tokens
+            or 1
+        )
 
     _BF16_GEMM_BACKEND = backend
 

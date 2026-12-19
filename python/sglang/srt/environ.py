@@ -325,6 +325,10 @@ class Envs:
     SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
+    # Qwen on SM120: override the small-M fast-path row cap (default:
+    # speculative_num_draft_tokens). The fused kernels support up to 16 rows;
+    # >4 lets speculative verify batches of 2..4 concurrent requests use them.
+    SGLANG_SM120_QWEN_REQUEST_ROWS = EnvInt(None)
     # Qwen on SM120 (experiment 2026-12-17, off by default): give the TARGET a
     # dual-mode lm_head -- decode/verify rows run an NVFP4 Marlin copy, prefill-sized
     # rows keep the original BF16 GEMM. The target head defines output quality, so
